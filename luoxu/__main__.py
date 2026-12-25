@@ -24,17 +24,30 @@ class Indexer:
     self.mark_as_read = config['telegram'].get('mark_as_read', True)
     self.dbstore = None
     self.msg_handlers = []
+    self.plugins = {}
 
-  async def load_plugins(self, client):
+  def load_plugins(self):
     for plugin, conf in self.config.get('plugin', {}).items():
       if not conf.get('enabled', True):
         continue
 
       logger.info('loading plugin %s', plugin)
       mod = importlib.import_module(f'luoxu_plugins.{plugin}')
-      ret = mod.register(self, client)
-      if inspect.isawaitable(ret):
-        await ret
+      self.plugins[plugin] = mod
+
+  def register_plugins_web(self, app, prefix):
+    for plugin, mod in self.plugins.items():
+      if func := getattr(mod, 'register_web', None):
+        logger.info('registering web plugin %s', plugin)
+        func(app, prefix)
+
+  async def register_plugins(self, client):
+    for plugin, mod in self.plugins.items():
+      if func := getattr(mod, 'register', None):
+        logger.info('registering plugin %s', plugin)
+        ret = func(self, client)
+        if inspect.isawaitable(ret):
+          await ret
 
   def add_msg_handler(self, handler, pattern='.*'):
     self.msg_handlers.append((handler, re.compile(pattern)))
@@ -66,6 +79,7 @@ class Indexer:
         asyncio.create_task(handler(event))
 
   async def run(self):
+    self.load_plugins()
     config = self.config
     tg_config = config['telegram']
     client = create_client(tg_config)
@@ -77,14 +91,16 @@ class Indexer:
     web_config = config['web']
     cache_dir = web_config['cache_dir']
     os.makedirs(cache_dir, exist_ok=True)
+    prefix = web_config['prefix']
     app = myweb.setup_app(
       db, client,
       os.path.abspath(cache_dir),
       os.path.abspath(web_config['default_avatar']),
       os.path.abspath(web_config['ghost_avatar']),
-      prefix = web_config['prefix'],
+      prefix = prefix,
       origins = web_config['origins'],
     )
+    self.register_plugins_web(app, prefix)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(
@@ -120,7 +136,7 @@ class Indexer:
     client.add_event_handler(self.on_message, events.NewMessage(chats=index_group_ids))
     client.add_event_handler(self.on_message, events.MessageEdited(chats=index_group_ids))
 
-    await self.load_plugins(client)
+    await self.register_plugins(client)
 
     try:
       while True:
